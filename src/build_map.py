@@ -154,32 +154,28 @@ def company_jobs(entry: dict, index: dict, cfg: dict) -> list:
     return out
 
 
-def job_lookup(entries: list, index: dict, cfg: dict) -> dict:
+def job_lookup(index: dict, cfg: dict) -> dict:
     """ดัชนีงานทั้งชุด (id → ชื่อ/บริษัท/คะแนน/url) สำหรับแผง "งานที่ปักหมุดไว้".
 
-    ครอบทั้งบริษัทที่ขึ้นแผนที่และไม่ขึ้น — งานที่ปักอาจอยู่บริษัทนอกกรุงเทพ
+    ครอบทุกบริษัทใน jobs.json — ไม่จำกัดเฉพาะบริษัทที่ geocode แล้วใน companies.json
+    (47 บริษัท) · งานที่ปักจึงมีแถวเสมอ และจับคู่ชื่อบริษัทกับหมุดที่มีอยู่ได้
     ฝังใน payload ตอน build เพื่อให้หน้าเว็บทำงานแบบไฟล์เดียวจบ (ไม่ fetch)
     """
     out = {}
-    for entry in entries:
-        company = str(entry.get("company") or "").strip()
-        for job_id in entry.get("job_ids") or []:
-            key = str(job_id)
-            if key in out:
-                continue
-            job = index.get(key)
-            if not job:
-                continue
-            try:
-                score = int(filters_mod.score(job, cfg))
-            except Exception:
-                score = 0
-            out[key] = {
-                "title": str(job.get("title") or ""),
-                "company": company,
-                "score": score,
-                "url": str(job.get("url") or ""),
-            }
+    for key, job in index.items():
+        company = str(job.get("company") or "").strip()
+        if not company:
+            continue
+        try:
+            score = int(filters_mod.score(job, cfg))
+        except Exception:
+            score = 0
+        out[str(key)] = {
+            "title": str(job.get("title") or ""),
+            "company": company,
+            "score": score,
+            "url": str(job.get("url") or ""),
+        }
     return out
 
 
@@ -247,7 +243,7 @@ def build_payload(entries: list, index: dict, cfg: dict, overrides: dict | None 
         "map_id": MAP_ID,
         "companies": on_map,
         "off_map": off_map,
-        "jobs": job_lookup(entries, index, cfg),
+        "jobs": job_lookup(index, cfg),
         "overrides": {
             "read": len(overrides),
             "applied": applied,
@@ -568,6 +564,8 @@ aside .hint{margin:0;padding:8px 12px;font-size:12px;color:var(--muted);border-b
  color:var(--accent);border-radius:6px;cursor:pointer;line-height:16px}
 .findbtn:hover{border-color:var(--accent);background:#f2f7ff}
 .findbtn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  .pj-goto{font:inherit;font-size:11.5px;padding:2px 8px;min-height:24px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  .pj-goto:hover{border-color:var(--accent);background:#f2f7ff}
 #offlist .rowbtns,#approxlist .rowbtns{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:3px}
 .findres{font-size:11.5px;color:var(--found)}
 .findres[hidden]{display:none}
@@ -964,6 +962,14 @@ window.MAPDATA = __MAPDATA__;
   function countPinned(company) {
     var n = 0;
     (company.jobs || []).forEach(function (job) { if (isPinned(job.id)) n++; });
+    if (n || !company || !company.company) return n;
+    /* บริษัทที่ไม่อยู่ใน companies.json (placeholder จาก findCompany) jobs ว่าง —
+       นับจากงานที่ปักโดยตรง เพื่อให้โหมด pinned/ไฮไลต์เห็นบริษัทนี้ด้วย */
+    var name = String(company.company).trim();
+    pins.forEach(function (id) {
+      var job = JOBS[id];
+      if (job && String(job.company || '').trim() === name) n++;
+    });
     return n;
   }
 
@@ -978,11 +984,16 @@ window.MAPDATA = __MAPDATA__;
     } catch (e) { /* file:// หรือ sandbox ปิดประวัติ — ไม่เป็นไร */ }
   }
 
-  /* จำนวนบริษัทบนแผนที่ที่มีงานถูกปัก (= หมุดที่เห็นในโหมด pinned) */
+  /* จำนวนบริษัทที่มีงานถูกปัก (= บริษัทที่เห็นในโหมด pinned) — นับจากงานที่ปัก → ชื่อบริษัท
+     ใน DATA.jobs ไม่จำกัดเฉพาะบริษัทที่ geocode แล้วใน companies.json */
   function pinnedCompanyCount() {
-    var n = 0;
-    (DATA.companies || []).forEach(function (company) { if (countPinned(company) > 0) n++; });
-    return n;
+    var names = {};
+    pins.forEach(function (id) {
+      var job = JOBS[id];
+      var name = job ? String(job.company || '').trim() : '';
+      if (name) names[name] = 1;
+    });
+    return Object.keys(names).length;
   }
 
   function updateViewUI() {
@@ -1033,6 +1044,25 @@ window.MAPDATA = __MAPDATA__;
       meta.appendChild(el('span', null, job.company || '(ไม่ทราบบริษัท)'));
       meta.appendChild(el('span', null, 'คะแนน ' + (typeof job.score === 'number' ? job.score : 0)));
       li.appendChild(meta);
+    }
+    var co = job ? String(job.company || '').trim() : '';
+    if (co) {
+      var actions = el('div', 'rowbtns');
+      if (recsByCompany[co]) {
+        var gt = el('button', 'pj-goto', 'ดูบนแผนที่');
+        gt.type = 'button';
+        gt.dataset.company = co;
+        actions.appendChild(gt);
+      } else {
+        var findBtn = el('button', 'findbtn', 'ค้นหาใน Google');
+        findBtn.type = 'button';
+        findBtn.dataset.company = co;
+        actions.appendChild(findBtn);
+        var findRes = el('span', 'findres');
+        findRes.hidden = true;
+        actions.appendChild(findRes);
+      }
+      li.appendChild(actions);
     }
     var remove = el('button', 'pj-remove', 'เอาเครื่องหมายออก');
     remove.type = 'button';
@@ -1189,8 +1219,18 @@ window.MAPDATA = __MAPDATA__;
     for (var i = 0; i < all.length; i++) {
       if (String(all[i].company) === String(name)) return all[i];
     }
+    /* บริษัทนอก companies.json: ดึงงานของบริษัทนี้จาก DATA.jobs ทั้งชุด
+       (ไม่งั้น info window ของหมุดที่เพิ่งปักจะบอกว่า "ไม่มีงาน" ทั้งที่มีงานปักอยู่) */
+    var target = String(name).trim();
+    var jobs = [];
+    Object.keys(JOBS).forEach(function (id) {
+      var job = JOBS[id];
+      if (job && String(job.company || '').trim() === target) {
+        jobs.push({ id: id, title: job.title, url: job.url, score: job.score });
+      }
+    });
     return { company: String(name), lat: null, lng: null, formatted_address: '', province: '',
-             accuracy: 'unknown', status: 'unknown', jobs: [] };
+             accuracy: 'unknown', status: 'unknown', jobs: jobs };
   }
 
   function openInfo(rec) {
@@ -1244,7 +1284,7 @@ window.MAPDATA = __MAPDATA__;
 
   /* เขียนผลค้นหา/ผลลากลงแถวในแผง (off-map หรือพิกัดหยาบ) — ไม่มีแถวก็ไม่เป็นไร */
   function updateRow(company, text) {
-    var rows = document.querySelectorAll('#offlist li, #approxlist li');
+    var rows = document.querySelectorAll('#offlist li, #approxlist li, #pinlist li');
     for (var i = 0; i < rows.length; i++) {
       var res = rows[i].querySelector('.findres');
       if (!res) continue;
@@ -1370,6 +1410,7 @@ window.MAPDATA = __MAPDATA__;
       }
       updateRow(company, label + ' → ปักหมุดแล้ว');
       applyView(false);
+      renderPanel();   /* ปุ่มในแผงปักเปลี่ยนเป็น "ดูบนแผนที่" เมื่อหมุดเกิดแล้ว */
       if (rec) openInfo(rec);
     }).catch(function (err) {
       updateRow(company, 'ค้นหาไม่สำเร็จ (' + String((err && err.message) || err) + ')');
@@ -1502,14 +1543,20 @@ window.MAPDATA = __MAPDATA__;
     READY = true;
     updateExportUI();
     applyView(fromQueryView !== null);   /* โหมดเริ่มต้นคงเดิม (center กรุงเทพ) เว้นแต่ URL ระบุมา */
+    renderPanel();   /* ปุ่มในแผงปัก: บริษัทที่มีหมุดแล้วได้ "ดูบนแผนที่" แทนการค้นหา */
   };
 
   var pinList = document.getElementById('pinlist');
   if (pinList) {
     pinList.addEventListener('click', function (ev) {
       var btn = ev.target.closest ? ev.target.closest('button.pj-remove') : null;
-      if (!btn) return;
-      removePin(btn.dataset.jobId);
+      if (btn) { removePin(btn.dataset.jobId); return; }
+      var gt = ev.target.closest ? ev.target.closest('button.pj-goto') : null;
+      if (!gt || !state.map) return;
+      var rec = recsByCompany[gt.dataset.company];
+      if (!rec) return;
+      try { state.map.panTo(rec.position()); } catch (e) { /* ไม่เป็นไร */ }
+      openInfo(rec);
     });
   }
 
